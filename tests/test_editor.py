@@ -426,3 +426,11 @@ def test_ningun_especial_del_repo_tiene_textos_encimados(tmp_path, monkeypatch):
             continue
         r = especial.generar(archivo, tmp_path)
         assert not [a for a in r["alertas"] if a.startswith("lámina")], archivo.name
+
+
+def test_entrega_con_textos_como_texto_vuelve_al_modelo():
+    # Antes tumbaba la corrida con AttributeError; ahora es una observación para corregir.
+    entrega = {"slug": "x", "titular": "t", "rosters": [{"equipo": "A", "jugadores": []}],
+               "textos": "caption suelto"}
+    problemas, v = agente.revisar_entrega(entrega, [])
+    assert v is None and problemas and problemas[0].startswith("estructura:")
