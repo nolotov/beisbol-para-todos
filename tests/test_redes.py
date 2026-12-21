@@ -25,11 +25,14 @@ class Resp:
 # --- Threads -------------------------------------------------------------------------
 
 class ThreadsFalso:
-    def __init__(self, recientes=None, falla_respuesta_n=None):
+    def __init__(self, recientes=None, falla_respuesta_n=None, respuestas_de=None,
+                 publish_no_encontrado=0):
         self.llamadas, self.n = [], 0
         self.recientes = recientes or []
         self.falla_respuesta_n = falla_respuesta_n
         self.respuestas = 0
+        self.respuestas_de = respuestas_de or {}        # id del padre -> [respuestas]
+        self.publish_no_encontrado = publish_no_encontrado
 
     def get(self, url, params=None, timeout=None):
         ruta = url.split("/v1.0/", 1)[1]
@@ -38,6 +41,8 @@ class ThreadsFalso:
             return Resp({"id": "777", "username": "mbp.deportes"})
         if ruta.endswith("/threads"):
             return Resp({"data": self.recientes})
+        if ruta.endswith("/replies"):
+            return Resp({"data": self.respuestas_de.get(ruta.split("/")[0], [])})
         if params.get("fields") == "permalink":
             return Resp({"permalink": f"https://www.threads.net/@mbp.deportes/post/{ruta}"})
         return Resp({"status": "FINISHED"})
@@ -49,6 +54,11 @@ class ThreadsFalso:
             self.respuestas += 1
             if self.respuestas == self.falla_respuesta_n:
                 return Resp({"error": {"code": 1, "message": "boom " + TOKEN_TH}})
+        if ruta.endswith("threads_publish") and self.publish_no_encontrado:
+            self.publish_no_encontrado -= 1
+            return Resp({"error": {"code": 24, "error_subcode": 4279009,
+                                   "message": f"The media with id {data['creation_id']} "
+                                              "cannot be found."}})
         self.n += 1
         return Resp({"id": ("p" if ruta.endswith("threads_publish") else "c") + str(self.n)})
 
@@ -75,10 +85,62 @@ def test_threads_carrusel_y_respuestas_encadenadas():
 
 
 def test_threads_una_imagen_y_no_repite():
-    http = ThreadsFalso(recientes=[{"id": "9", "text": "Hola", "permalink": "https://t/9"}])
+    http = ThreadsFalso(recientes=[{"id": "9", "text": "Hola", "permalink": "https://t/9"}],
+                        respuestas_de={"9": [{"id": "10", "text": "x",
+                                              "username": "mbp.deportes"}]})
     hecho = cliente_th(http).publicar_hilo(["https://x/1.jpg"], ["Hola", "x"])
     assert hecho.duplicado and hecho.permalink == "https://t/9"
     assert not http.posts("threads_publish")
+
+
+def test_threads_reintenta_publicar_si_el_contenedor_aun_no_aparece():
+    # 21-dic-2026: "The media with id … cannot be found" al publicar la 2.ª parte del hilo
+    http = ThreadsFalso(publish_no_encontrado=2)
+    hecho = cliente_th(http).publicar_hilo(["https://x/1.jpg"], ["a", "b", "c", "d"])
+    assert not hecho.duplicado
+    pubs = http.posts("threads_publish")
+    assert len(pubs) == 6 and pubs[0] == pubs[1] == pubs[2]   # mismo contenedor, 2 reintentos
+    assert [c["text"] for c in http.posts("777/threads")] == ["a", "b", "c", "d"]
+
+
+def test_threads_error_pasajero_que_no_se_va_deja_el_hilo_parcial():
+    http = ThreadsFalso(publish_no_encontrado=1)
+    cliente = th.Threads(TOKEN_TH, http=http, pausa=0, reintentos=0)
+    with pytest.raises(th.ThreadsError, match="cannot be found"):
+        cliente.publicar_hilo([], ["a", "b"])
+
+
+def test_threads_reintento_completa_el_hilo_a_medias_sin_repetir():
+    # salió el primer post y la 2.ª parte (de otra cuenta hay una respuesta igual: no cuenta)
+    http = ThreadsFalso(
+        recientes=[{"id": "9", "text": "a", "permalink": "https://t/9"}],
+        respuestas_de={"9": [{"id": "50", "text": "c", "username": "otro"},
+                             {"id": "10", "text": "b", "username": "mbp.deportes"}],
+                       "10": [{"id": "51", "text": "c", "username": "otro"}]})
+    hecho = cliente_th(http).publicar_hilo(["https://x/1.jpg"], ["a", "b", "c", "d"])
+    assert not hecho.duplicado and hecho.media_id == "9" and hecho.permalink == "https://t/9"
+    cont = http.posts("777/threads")
+    assert [(c["text"], c["reply_to_id"]) for c in cont] == [("c", "10"), ("d", "p2")]
+
+
+def test_threads_sin_permiso_para_leer_respuestas_no_repite_nada():
+    class SinPermiso(ThreadsFalso):
+        def get(self, url, params=None, timeout=None):
+            if url.endswith("/replies"):
+                return Resp({"error": {"code": 10, "message": "no threads_read_replies"}})
+            return super().get(url, params, timeout)
+    http = SinPermiso(recientes=[{"id": "9", "text": "a", "permalink": "https://t/9"}])
+    with pytest.raises(th.PublicacionParcial, match="no pude revisar") as e:
+        cliente_th(http).publicar_hilo([], ["a", "b"])
+    assert e.value.permalink == "https://t/9" and not http.posts("777/threads")
+
+
+def test_threads_completar_hilo_que_vuelve_a_fallar_cuenta_bien_las_partes():
+    http = ThreadsFalso(recientes=[{"id": "9", "text": "a", "permalink": "https://t/9"}],
+                        falla_respuesta_n=2)
+    with pytest.raises(th.PublicacionParcial) as e:
+        cliente_th(http).publicar_hilo([], ["a", "b", "c", "d"])
+    assert "salieron 2 de 4" in str(e.value) and e.value.permalink == "https://t/9"
 
 
 def test_threads_hilo_a_medias_es_parcial_y_sin_token():
@@ -323,6 +385,19 @@ def test_hilo_parcial_no_ofrece_reintentar(tmp_path, jornada):
     flujo.avisar_resultados(tg(tele), plan, res, "9", "70", "x", "x")
     assert json.loads(tele.llamadas[0]["data"]["reply_markup"])["inline_keyboard"] == []
     assert "⚠️ X: hilo incompleto" in tele.llamadas[0]["data"]["text"]
+
+
+def test_hilo_de_threads_a_medias_si_ofrece_reintentar(tmp_path, jornada):
+    plan = _plan(tmp_path, jornada)
+    res = [flujo.Resultado("i", True, "https://i/1"),
+           flujo.Resultado("t", False, "https://t/1", "hilo incompleto: salieron 1 de 4 partes",
+                           parcial=True),
+           flujo.Resultado("x", True, "https://x/1")]
+    tele = TgFalso()
+    flujo.avisar_resultados(tg(tele), plan, res, "9", "70", "itx", "itx")
+    teclado = json.loads(tele.llamadas[0]["data"]["reply_markup"])["inline_keyboard"]
+    assert teclado[0][0]["callback_data"] == "pub:9:jornada:t:t"
+    assert "⚠️ Threads: hilo incompleto" in tele.llamadas[0]["data"]["text"]
 
 
 def test_threads_sin_url_publica_no_sale(tmp_path, jornada):
