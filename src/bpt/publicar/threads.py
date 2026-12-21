@@ -30,7 +30,20 @@ EXPLICACIONES = {
 
 
 class ThreadsError(RuntimeError):
-    pass
+    def __init__(self, mensaje: str, codigo: int | None = None):
+        super().__init__(mensaje)
+        self.codigo = codigo
+
+
+# Threads a veces responde "The media with id … cannot be found" al publicar un contenedor
+# que ya dijo FINISHED (sobre todo las respuestas de un hilo, recién creadas). Es pasajero:
+# basta esperar y volver a publicar el MISMO contenedor (un contenedor sale una sola vez, así
+# que reintentar no duplica). Pasó el 21-dic-2026: el hilo de la jornada quedó en 1 de 4.
+CODIGOS_PASAJEROS = {2, 24}
+
+
+def pasajero(e: ThreadsError) -> bool:
+    return e.codigo in CODIGOS_PASAJEROS or "cannot be found" in str(e)
 
 
 class PublicacionParcial(ThreadsError):
@@ -80,9 +93,10 @@ def revisar(textos: list[str]) -> list[str]:
 
 class Threads:
     def __init__(self, token: str, user_id: str | None = None, http=requests,
-                 pausa: float = 3.0, espera_max: float = 120.0):
+                 pausa: float = 3.0, espera_max: float = 120.0, reintentos: int = 4):
         self.token, self._user_id, self.http = token, user_id, http
-        self.pausa, self.espera_max = pausa, espera_max
+        self.pausa, self.espera_max, self.reintentos = pausa, espera_max, reintentos
+        self._username: str | None = None
 
     def _url(self, ruta: str) -> str:
         return f"{HOST}/{VERSION}/{ruta.lstrip('/')}"
@@ -98,7 +112,9 @@ class Threads:
         except Exception as e:  # noqa: BLE001
             raise ThreadsError(_limpiar(f"{ruta}: {e}", self.token)) from None
         if isinstance(cuerpo, dict) and "error" in cuerpo:
-            raise ThreadsError(_limpiar(f"{ruta}: {explicar(cuerpo['error'])}", self.token))
+            error = cuerpo["error"] if isinstance(cuerpo["error"], dict) else {}
+            raise ThreadsError(_limpiar(f"{ruta}: {explicar(error)}", self.token),
+                               error.get("code"))
         return cuerpo
 
     # --- Cuenta ---------------------------------------------------------------
@@ -111,6 +127,12 @@ class Threads:
         if not self._user_id:
             self._user_id = str(self.cuenta()["id"])
         return self._user_id
+
+    @property
+    def username(self) -> str:
+        if self._username is None:
+            self._username = str(self.cuenta().get("username") or "")
+        return self._username
 
     def limite(self) -> dict:
         datos = self._llamar("GET", f"{self.user_id}/threads_publishing_limit",
@@ -143,8 +165,15 @@ class Threads:
 
     def _publicar(self, contenedor: str) -> str:
         self.esperar(contenedor)
-        return self._llamar("POST", f"{self.user_id}/threads_publish",
-                            {"creation_id": contenedor})["id"]
+        for intento in range(self.reintentos + 1):
+            try:
+                return self._llamar("POST", f"{self.user_id}/threads_publish",
+                                    {"creation_id": contenedor})["id"]
+            except ThreadsError as e:
+                if intento >= self.reintentos or not pasajero(e):
+                    raise
+                time.sleep(self.pausa * 2 ** (intento + 1))   # 6, 12, 24, 48 s
+        raise AssertionError("inalcanzable")
 
     def permalink(self, media_id: str) -> str:
         return self._llamar("GET", media_id, {"fields": "permalink"}).get("permalink", "")
@@ -156,15 +185,69 @@ class Threads:
                 return m
         return None
 
+    def respuesta_propia(self, padre: str, texto: str) -> str | None:
+        """Id de la respuesta de esta cuenta a `padre` con ese texto, si ya existe."""
+        datos = self._llamar("GET", f"{padre}/replies",
+                             {"fields": "id,text,username"}).get("data", [])
+        clave = texto.strip()
+        for m in datos:
+            if (m.get("text") or "").strip() == clave and m.get("username") == self.username:
+                return str(m["id"])
+        return None
+
+    def _responder(self, raiz: str, enlace: str, textos: list[str]) -> None:
+        """Publica textos[1:] encadenados; cada uno responde al anterior."""
+        anterior = raiz
+        for i, t in enumerate(textos[1:], 2):
+            try:
+                c = self._contenedor({"media_type": "TEXT", "text": t, "reply_to_id": anterior})
+                anterior = self._publicar(c)
+            except ThreadsError as e:
+                raise PublicacionParcial(
+                    f"hilo incompleto: salieron {i - 1} de {len(textos)} partes ({e})",
+                    enlace) from None
+
+    def completar_hilo(self, previo: dict, textos: list[str]) -> Publicado:
+        """El primer post ya existe: busca las respuestas que ya salieron y publica las que
+        faltan. Así "Reintentar" completa un hilo a medias en vez de dejarlo como estaba."""
+        raiz = str(previo["id"])
+        enlace = previo.get("permalink", "")
+        anterior, hechas = raiz, 1
+        for t in textos[1:]:
+            try:
+                siguiente = self.respuesta_propia(anterior, t)
+            except ThreadsError as e:
+                # Sin poder leer las respuestas no se sabe cuáles faltan: mejor no repetir.
+                # (Leerlas pide el permiso threads_read_replies en la app de Meta.)
+                raise PublicacionParcial(
+                    f"el primer post ya estaba, pero no pude revisar qué respuestas faltan "
+                    f"({e})", enlace) from None
+            if not siguiente:
+                break
+            anterior, hechas = siguiente, hechas + 1
+        if hechas == len(textos):
+            return Publicado(raiz, enlace, duplicado=True)
+        try:
+            for i, t in enumerate(textos[hechas:], hechas + 1):
+                c = self._contenedor({"media_type": "TEXT", "text": t, "reply_to_id": anterior})
+                anterior = self._publicar(c)
+                hechas = i
+        except ThreadsError as e:
+            raise PublicacionParcial(
+                f"hilo incompleto: salieron {hechas} de {len(textos)} partes ({e})",
+                enlace) from None
+        return Publicado(raiz, enlace)
+
     def publicar_hilo(self, urls: list[str], textos: list[str]) -> Publicado:
-        """Primer post con la(s) imagen(es) y el primer texto; el resto, como respuestas."""
+        """Primer post con la(s) imagen(es) y el primer texto; el resto, como respuestas.
+        Si el primer post ya estaba (reintento), completa las respuestas que falten."""
         problemas = revisar(textos)
         if problemas:
             raise ThreadsError("; ".join(problemas))
         urls = urls[:MAX_CARRUSEL]
         previo = self.ya_publicado(textos[0])
         if previo:
-            return Publicado(previo["id"], previo.get("permalink", ""), duplicado=True)
+            return self.completar_hilo(previo, textos)
 
         if not urls:
             raiz_c = self._contenedor({"media_type": "TEXT", "text": textos[0]})
@@ -182,14 +265,5 @@ class Threads:
                                        "text": textos[0]})
         raiz = self._publicar(raiz_c)
         enlace = self.permalink(raiz)
-
-        anterior = raiz
-        for i, t in enumerate(textos[1:], 2):
-            try:
-                c = self._contenedor({"media_type": "TEXT", "text": t, "reply_to_id": anterior})
-                anterior = self._publicar(c)
-            except ThreadsError as e:
-                raise PublicacionParcial(
-                    f"hilo incompleto: salieron {i - 1} de {len(textos)} partes ({e})",
-                    enlace) from None
+        self._responder(raiz, enlace, textos)
         return Publicado(raiz, enlace)

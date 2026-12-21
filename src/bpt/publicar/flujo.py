@@ -94,7 +94,8 @@ class Resultado:
     ok: bool
     permalink: str = ""
     motivo: str = ""
-    parcial: bool = False       # hilo a medias: no se ofrece reintentar (saldría repetido)
+    parcial: bool = False       # hilo a medias: solo Threads ofrece reintentar (completa lo que
+                                # falta); en X saldría repetido
     duplicado: bool = False
     media_id: str = ""          # id de la publicación en la red (para las métricas)
 
@@ -167,7 +168,10 @@ def avisar_resultados(tg: telegram.Telegram, plan: dict, resultados: list[Result
                       run_id: str, message_id: str, destino: str, quedan: str) -> None:
     historia = plan.get("tipo") == piezas.HISTORIA
     texto = _base(plan) + "\n\n" + "\n".join(r.linea(historia) for r in resultados)
-    fallidas = "".join(r.red for r in resultados if not r.ok and not r.parcial)
+    # Un hilo de Threads a medias sí se puede reintentar: publicar_hilo completa las
+    # respuestas que faltan sin repetir las que ya salieron. En X no (saldría repetido).
+    fallidas = "".join(r.red for r in resultados
+                       if not r.ok and (not r.parcial or r.red == "t"))
     filas = []
     if fallidas:
         filas = [[{"text": f"🔁 Reintentar en {redes.nombres(fallidas)}",
