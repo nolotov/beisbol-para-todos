@@ -188,3 +188,24 @@ def test_lamina_de_tipo_desconocido_se_rechaza(tmp_path):
     malo.write_text(json.dumps(datos), encoding="utf-8")
     with pytest.raises(especial.EspecialError):
         especial.generar(malo, tmp_path)
+
+
+@pytest.mark.parametrize("cambio", [
+    {"textos": "caption suelto"},
+    {"laminas": ["portada"]},
+    {"laminas": "portada"},
+])
+def test_bloque_como_texto_se_rechaza_con_error_claro(cambio):
+    # El 17-dic el agente editor entregó un bloque como texto y la validación tumbó la
+    # corrida con AttributeError ('str' object has no attribute 'get').
+    datos = {"slug": "x", "titular": "t", "rosters": [{"equipo": "A", "jugadores": []}],
+             "textos": {"instagram": "c", "hilo_x": ["1", "2", "3"]}}
+    datos.update(cambio)
+    with pytest.raises(especial.EspecialError):
+        especial.validar_estructura(datos)
+
+
+def test_historia_como_texto_se_rechaza_con_error_claro():
+    with pytest.raises(especial.EspecialError):
+        especial.validar_estructura({"tipo": "historia", "slug": "x", "titular": "t",
+                                     "historia": "titulo y marcador"})

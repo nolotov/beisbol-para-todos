@@ -41,11 +41,17 @@ def cargar(archivo: Path) -> dict:
 
 
 def validar_estructura(datos: dict) -> dict:
+    # El agente editor a veces entrega un bloque como texto en vez de objeto; se rechaza con
+    # un EspecialError claro (y el agente se lo devuelve al modelo) en vez de un AttributeError.
+    if not isinstance(datos, dict):
+        raise EspecialError("el especial debe ser un objeto JSON")
     if datos.get("tipo") == HISTORIA:
         for campo in ("slug", "titular", "historia"):
             if campo not in datos:
                 raise EspecialError(f"a la historia especial le falta '{campo}'")
         h = datos["historia"]
+        if not isinstance(h, dict):
+            raise EspecialError("'historia' debe ser un objeto con 'titulo' y 'marcador'")
         for campo in ("titulo", "marcador"):
             if campo not in h:
                 raise EspecialError(f"a la historia especial le falta 'historia.{campo}'")
@@ -57,13 +63,20 @@ def validar_estructura(datos: dict) -> dict:
         raise EspecialError("al especial le faltan 'rosters' o 'laminas'")
     if datos.get("laminas"):
         from bpt.viz.carrusel_card import CON_EQUIPOS, tipos_validos
+        if not isinstance(datos["laminas"], list):
+            raise EspecialError("'laminas' debe ser una lista de objetos")
         for i, l in enumerate(datos["laminas"], 1):
+            if not isinstance(l, dict):
+                raise EspecialError(f"lámina {i}: debe ser un objeto con 'tipo'")
             if l.get("tipo") not in tipos_validos():
                 raise EspecialError(f"lámina {i}: tipo desconocido '{l.get('tipo')}'")
         usa_equipos = any(l["tipo"] in CON_EQUIPOS for l in datos["laminas"])
-        if (usa_equipos or datos.get("equipos")) and set(datos.get("equipos", {})) != {"A", "B"}:
+        equipos = datos.get("equipos", {})
+        if (usa_equipos or equipos) and (not isinstance(equipos, dict) or set(equipos) != {"A", "B"}):
             raise EspecialError("un especial con duelo necesita 'equipos' con A y B")
     t = datos["textos"]
+    if not isinstance(t, dict):
+        raise EspecialError("'textos' debe ser un objeto con 'instagram' e 'hilo_x'")
     if not t.get("instagram") or not t.get("hilo_x"):
         raise EspecialError("el especial necesita caption de Instagram e hilo")
     return datos

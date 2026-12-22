@@ -70,7 +70,7 @@ def revisar_entrega(e: dict, evidencia: list[dict]) -> tuple[list[str], verifica
     """Problemas de estructura o de verificación (sin consultar la red: eso va al final)."""
     try:
         E.validar_estructura(e)
-    except (E.EspecialError, KeyError, TypeError) as err:
+    except (E.EspecialError, KeyError, TypeError, AttributeError) as err:
         return [f"estructura: {err}"], None
     v = verificador.verificar(e, evidencia=evidencia, hechos=False)
     problemas = []
